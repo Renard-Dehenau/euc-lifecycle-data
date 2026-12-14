@@ -1,6 +1,8 @@
 name: Microsoft Lifecycle Power BI Export
 
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: '0 6 * * 0'
@@ -12,24 +14,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --no-cache-dir -r requirements.txt
+      - run: python -m pytest -q
   export:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
     steps:
       - name: Check out lifecycle repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-          persist-credentials: false
+          persist-credentials: true
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-          cache: pip
+
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install --no-cache-dir -r requirements.txt
       - name: Run regression tests
         run: python -m pytest -q tests
       - name: Download workbook and export expanded lifecycle CSV
@@ -47,48 +63,6 @@ jobs:
           assert all(not r['Description'].lstrip().startswith('{') for r in rows)
           print(f'Validated {len(rows)} EUC lifecycle records with {len(OUTPUT_COLUMNS)} columns')
           PY
-      - name: Upload diagnostic artifact
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: euc-lifecycle-diagnostics
-          path: |
-            data/rejected/microsoft-lifecycle-rejected.csv
-            data/metadata/microsoft-lifecycle-*.csv
-            data/logs/microsoft-lifecycle.log
-          if-no-files-found: warn
-          retention-days: 30
-      - name: Upload validated publication files
-        uses: actions/upload-artifact@v6
-        with:
-          name: euc-lifecycle-validated
-          path: |
-            data/normalized/microsoft-lifecycle.csv
-            data/history/microsoft-lifecycle-history.csv
-            data/rejected/microsoft-lifecycle-rejected.csv
-            data/metadata/microsoft-lifecycle-*.csv
-            data/legacy/
-          if-no-files-found: error
-          retention-days: 7
-
-  publish:
-    name: Publish validated outputs to main
-    needs: export
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Check out clean main branch
-        uses: actions/checkout@v6
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: true
-      - name: Download validated publication files
-        uses: actions/download-artifact@v7
-        with:
-          name: euc-lifecycle-validated
-          path: data
       - name: Commit and publish normalized files
         shell: bash
         run: |
@@ -100,6 +74,8 @@ jobs:
             data/rejected/microsoft-lifecycle-rejected.csv \
             data/metadata/microsoft-lifecycle-statistics.csv \
             data/metadata/microsoft-lifecycle-statistics-history.csv \
+            data/metadata/microsoft-lifecycle-reconciliation.csv \
+            data/metadata/microsoft-lifecycle-reconciliation-history.csv \
             data/metadata/microsoft-lifecycle-warnings.csv
           if [ -d data/legacy ]; then
             git add -A -- data/legacy/
@@ -109,12 +85,17 @@ jobs:
             exit 0
           fi
           git commit -m 'data: publish expanded EUC lifecycle CSV'
-          # Never rebase a dirty worktree; unlike the exporter, this job
-          # starts fresh and receives only the validated publication files.
-          test -z "$(git status --porcelain)" || {
-            echo 'Uncommitted files remain after publishing selection.' >&2
-            git status --short
-            exit 1
-          }
-          git pull --rebase origin main
+          # Runtime diagnostics are local only; stage no unrelated files.
+          git pull --rebase --autostash origin main
           git push origin HEAD:main
+
+      - name: Record workflow outcome for historical SQL reporting
+        if: ${{ always() && !cancelled() }}
+        env:
+          EXPORT_JOB_STATUS: ${{ job.status }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          python3 scripts/record_workflow_run.py --dataset microsoft-lifecycle --status "$EXPORT_JOB_STATUS" --metrics-file data/metadata/microsoft-lifecycle-reconciliation.csv

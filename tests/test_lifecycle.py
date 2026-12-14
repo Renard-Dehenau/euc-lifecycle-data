@@ -96,7 +96,13 @@ def test_migration_preserves_history_and_archives_legacy_json(tmp_path):
     original['ContentHash'] = 'legacy-hash'
     rc.atomic_text(paths.HISTORY_FILE, rc.serialize_csv([original], rc.OUTPUT_COLUMNS))
     backup_bytes = paths.HISTORY_FILE.read_bytes()
+    rc.atomic_text(paths.NORMALIZED_FILE, rc.serialize_csv([original], rc.OUTPUT_COLUMNS))
     pipeline(tmp_path, [item])
+    reconciliation = rc.read_csv(paths.STATISTICS_FILE.with_name('microsoft-lifecycle-reconciliation.csv'), rc.RECONCILIATION_COLUMNS)[0]
+    assert reconciliation['BaselineStatus'] == 'MIGRATED'
+    assert reconciliation['UnchangedRecords'] == '1'
+    assert reconciliation['UpdatedRecords'] == '0'
+    assert reconciliation['RemovedFromSnapshotRecords'] == '0'
     backups = list((tmp_path/'data'/'legacy').glob('microsoft-lifecycle-history.schema-*.csv'))
     assert len(backups) == 1
     assert backups[0].read_bytes() == backup_bytes
