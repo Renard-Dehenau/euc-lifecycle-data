@@ -16,13 +16,13 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
     steps:
       - name: Check out lifecycle repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-          persist-credentials: false
+          persist-credentials: true
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -47,48 +47,6 @@ jobs:
           assert all(not r['Description'].lstrip().startswith('{') for r in rows)
           print(f'Validated {len(rows)} EUC lifecycle records with {len(OUTPUT_COLUMNS)} columns')
           PY
-      - name: Upload diagnostic artifact
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: euc-lifecycle-diagnostics
-          path: |
-            data/rejected/microsoft-lifecycle-rejected.csv
-            data/metadata/microsoft-lifecycle-*.csv
-            data/logs/microsoft-lifecycle.log
-          if-no-files-found: warn
-          retention-days: 30
-      - name: Upload validated publication files
-        uses: actions/upload-artifact@v6
-        with:
-          name: euc-lifecycle-validated
-          path: |
-            data/normalized/microsoft-lifecycle.csv
-            data/history/microsoft-lifecycle-history.csv
-            data/rejected/microsoft-lifecycle-rejected.csv
-            data/metadata/microsoft-lifecycle-*.csv
-            data/legacy/
-          if-no-files-found: error
-          retention-days: 7
-
-  publish:
-    name: Publish validated outputs to main
-    needs: export
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Check out clean main branch
-        uses: actions/checkout@v6
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: true
-      - name: Download validated publication files
-        uses: actions/download-artifact@v7
-        with:
-          name: euc-lifecycle-validated
-          path: data
       - name: Commit and publish normalized files
         shell: bash
         run: |
