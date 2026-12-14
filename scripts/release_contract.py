@@ -349,7 +349,8 @@ RECONCILIATION_COLUMNS = [
     "HistoricalRevisions", "RunStatus",
 ]
 
-def write_reconciliation(paths, source, previous, accepted, rejected_count, history_count):
+def write_reconciliation(paths, source, previous, accepted, rejected_count, history_count,
+                         *, baseline_status=None, status="SUCCESS", extraction_complete=True):
     import uuid
     run_id = os.getenv("GITHUB_RUN_ID") or str(uuid.uuid4())
     attempt = os.getenv("GITHUB_RUN_ATTEMPT", "1")
@@ -359,14 +360,14 @@ def write_reconciliation(paths, source, previous, accepted, rejected_count, hist
     row = {
         "RunId": run_id, "RunAttempt": attempt, "RunAtUtc": now,
         "SnapshotDate": now[:10], "SchemaVersion": "1.0", "Source": source,
-        "BaselineStatus": "SCHEMA_MISMATCH" if old is None else "AVAILABLE",
+        "BaselineStatus": baseline_status or ("SCHEMA_MISMATCH" if old is None else "AVAILABLE"),
         "PreviousRecords": None if old is None else len(old),
-        "ExtractedUniqueRecords": len(new), "PublishedRecords": len(new),
-        "PreservedNonObservedRecords": 0, "WithdrawnRecords": None,
-        "RejectedRecords": rejected_count, "ExtractionErrors": 0,
-        "HistoricalRevisions": history_count, "RunStatus": "SUCCESS",
+        "ExtractedUniqueRecords": len(new), "PublishedRecords": len(new) if status == "SUCCESS" else None,
+        "PreservedNonObservedRecords": 0 if extraction_complete and status == "SUCCESS" else None, "WithdrawnRecords": None,
+        "RejectedRecords": rejected_count, "ExtractionErrors": 0 if status == "SUCCESS" else None,
+        "HistoricalRevisions": history_count, "RunStatus": status,
     }
-    if old is not None:
+    if old is not None and status == "SUCCESS" and extraction_complete:
         common = old.keys() & new.keys()
         changed = sum(old[k]["ContentHash"] != new[k]["ContentHash"] for k in common)
         row.update(InsertedRecords=len(new.keys() - old.keys()),
@@ -398,6 +399,9 @@ def run_pipeline(
     accepted: list[dict[str, Any]] = []
     raw_count = 0
     baseline = None
+    baseline_status = "FIRST_RUN"
+    history_count = None
+    extraction_complete = False
     status = "FAILED"
     error_message = None
 
@@ -406,10 +410,27 @@ def run_pipeline(
         LOG.warning("%s %s", code, message)
 
     try:
-        try:
-            baseline = read_csv(paths.NORMALIZED_FILE, output_columns)
-        except CsvSchemaMismatch:
-            warn("RECONCILIATION_BASELINE_UNAVAILABLE", "Previous snapshot schema differs; change counts will be null")
+        if paths.NORMALIZED_FILE.exists():
+            try:
+                baseline = read_csv(paths.NORMALIZED_FILE, output_columns)
+                baseline_status = "AVAILABLE"
+            except CsvSchemaMismatch:
+                migration_codes = set()
+                def baseline_warn(code, message):
+                    migration_codes.add(code)
+                    warn(code, message)
+                migrated = read_historical_csv(paths.NORMALIZED_FILE, output_columns,
+                                               warn=baseline_warn, migrate=history_migrator)
+                if migration_codes & {"LEGACY_CSV_EXPANDED", "LEGACY_CSV_REORDERED"}:
+                    baseline = migrated
+                    baseline_status = "MIGRATED"
+                else:
+                    baseline_status = "SCHEMA_MISMATCH"
+                    warn("RECONCILIATION_BASELINE_UNAVAILABLE", "Previous snapshot cannot be safely migrated; change counts will be null")
+            if baseline is not None:
+                ids = [row.get("RecordId") for row in baseline]
+                if not all(ids) or len(ids) != len(set(ids)) or any(not row.get("ContentHash") for row in baseline):
+                    raise RuntimeError("INVALID_RECONCILIATION_BASELINE")
         records = extractor()  # failure must NOT fall back silently to stale data
         seen: set[str] = set()
         for index, item in enumerate(records):
@@ -442,6 +463,7 @@ def run_pipeline(
             raise RuntimeError(f"REJECTION_THRESHOLD_EXCEEDED: {len(rejected)}/{raw_count}")
         if rejected:
             warn("REJECTED_RECORDS", f"{len(rejected)} of {raw_count} source records rejected")
+        extraction_complete = not rejected
         accepted.sort(key=lambda r: (r["Source"], r["ReleaseId"]))
         history = read_historical_csv(paths.HISTORY_FILE, output_columns, warn=warn, migrate=history_migrator)
         # Change-only history prevents unchanged daily snapshots inflating Git history.
@@ -456,6 +478,7 @@ def run_pipeline(
                 history_rows.append(row)
         # Save history first, current file last. A source failure never publishes stale data.
         atomic_text(paths.HISTORY_FILE, serialize_csv(history_rows, output_columns))
+        history_count = len(history_rows)
         status = "SUCCESS"
     except Exception as e:
         error_message = str(e)
@@ -517,8 +540,15 @@ def run_pipeline(
                     status = "FAILED"
                     error_message = "Could not write statistics history"
     if status != "SUCCESS":
+        try:
+            write_reconciliation(paths, source, baseline, accepted, len(rejected), history_count,
+                                 baseline_status=baseline_status, status="FAILED", extraction_complete=False)
+        except Exception:
+            LOG.exception("Could not write failed-run reconciliation")
         raise RuntimeError(error_message or "Pipeline failed")
-    write_reconciliation(paths, source, baseline, accepted, len(rejected), len(history_rows))
+    write_reconciliation(paths, source, baseline, accepted, len(rejected), history_count,
+                         baseline_status=baseline_status if extraction_complete else "INCOMPLETE_EXTRACTION",
+                         extraction_complete=extraction_complete)
     atomic_text(paths.NORMALIZED_FILE, serialize_csv(accepted, output_columns))
     LOG.info("Published %s records to %s", len(accepted), paths.NORMALIZED_FILE)
     return stats

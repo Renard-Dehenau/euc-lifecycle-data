@@ -29,3 +29,23 @@ def test_reconciliation_counts_and_history(tmp_path, monkeypatch):
     assert row["BaselineStatus"] == "SCHEMA_MISMATCH"
     assert row["InsertedRecords"] == ""
     assert len(rc.read_csv(history, rc.RECONCILIATION_COLUMNS)) == 2
+
+
+def test_incomplete_and_failed_reconciliation_counts_are_unknown(tmp_path, monkeypatch):
+    paths = rc.output_paths(tmp_path, "sample")
+    old = [{"RecordId": "a", "ContentHash": "1"}, {"RecordId": "b", "ContentHash": "1"}]
+    new = [{"RecordId": "a", "ContentHash": "1"}]
+    monkeypatch.setenv("GITHUB_RUN_ID", "200")
+    rc.write_reconciliation(paths, "S", old, new, 1, 2,
+                            baseline_status="INCOMPLETE_EXTRACTION", extraction_complete=False)
+    current = paths.STATISTICS_FILE.with_name("sample-reconciliation.csv")
+    row = rc.read_csv(current, rc.RECONCILIATION_COLUMNS)[0]
+    assert row["RemovedFromSnapshotRecords"] == ""
+    assert row["InsertedRecords"] == ""
+    monkeypatch.setenv("GITHUB_RUN_ID", "201")
+    rc.write_reconciliation(paths, "S", old, new, 1, None,
+                            status="FAILED", extraction_complete=False)
+    row = rc.read_csv(current, rc.RECONCILIATION_COLUMNS)[0]
+    assert row["RunStatus"] == "FAILED"
+    assert row["PublishedRecords"] == ""
+    assert row["UpdatedRecords"] == ""
