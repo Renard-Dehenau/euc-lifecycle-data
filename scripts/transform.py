@@ -80,6 +80,13 @@ def parse_workbook(path: Path) -> list[dict]:
     df = pd.read_excel(path, engine="openpyxl")
     if df.empty or "Product Listing Name" not in df.columns:
         raise RuntimeError("Unexpected lifecycle workbook: missing Product Listing Name or no records")
+    # Entirely empty spreadsheet separator rows are not product records.
+    # Preserve partially populated rows so the contract can reject real defects.
+    original_count = len(df)
+    df = df.dropna(how="all")
+    print(f"Lifecycle workbook: {original_count} rows, {original_count - len(df)} completely empty rows excluded")
+    if df.empty:
+        raise RuntimeError("Lifecycle workbook contains no nonempty product rows")
     df = df.astype(object).where(pd.notna(df), None)
     return df.to_dict(orient="records")
 

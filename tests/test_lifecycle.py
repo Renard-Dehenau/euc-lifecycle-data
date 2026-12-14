@@ -148,3 +148,19 @@ def test_workbook_fixture_is_real_and_parseable():
     rows = transform.parse_workbook(src)
     assert len(rows) > 100
     assert 'Product Listing Name' in rows[0]
+
+
+def test_workbook_ignores_only_completely_empty_rows(tmp_path):
+    import pandas as pd
+    import transform
+    workbook = tmp_path / "source.xlsx"
+    pd.DataFrame([
+        {"Product Listing Name": "Windows", "Edition": "Enterprise"},
+        {"Product Listing Name": None, "Edition": None},
+        {"Product Listing Name": None, "Edition": "Orphan edition"},
+        {"Product Listing Name": "Office", "Edition": None},
+    ]).to_excel(workbook, index=False)
+    rows = transform.parse_workbook(workbook)
+    assert len(rows) == 3
+    assert rows[1]["Edition"] == "Orphan edition"
+    assert rows[1]["Product Listing Name"] is None
