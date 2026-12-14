@@ -248,7 +248,7 @@ def read_csv(path: Path, columns: list[str]) -> list[dict[str, str]]:
                 f"found {len(reader.fieldnames or [])}"
             )
         rows = list(reader)
-        if any(None in row for row in rows):
+        if any(None in row or any(v is None for v in row.values()) for row in rows):
             raise RuntimeError(f"Malformed CSV rows in {path}; refusing overwrite")
         return rows
 
@@ -341,31 +341,78 @@ def log_setup(path: Path) -> None:
     LOG.addHandler(stream_handler)
 
 
-RECONCILIATION_COLUMNS = [
+def archive_legacy_csv(path: Path) -> Path:
+    """Make an idempotent, content-addressed copy of an old CSV."""
+    raw = path.read_bytes()
+    digest_suffix = hashlib.sha256(raw).hexdigest()[:16]
+    backup = path.parents[1] / "legacy" / f"{path.stem}.schema-{digest_suffix}{path.suffix}"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    if backup.exists():
+        if backup.read_bytes() != raw:
+            raise RuntimeError(f"Legacy backup collision at {backup}; refusing overwrite")
+    else:
+        shutil.copy2(path, backup)
+    if backup.read_bytes() != raw:
+        raise RuntimeError(f"Could not verify legacy CSV backup: {backup}")
+    return backup
+
+
+RECONCILIATION_V1_COLUMNS = [
     "RunId", "RunAttempt", "RunAtUtc", "SnapshotDate", "SchemaVersion", "Source",
     "BaselineStatus", "PreviousRecords", "ExtractedUniqueRecords", "PublishedRecords",
     "InsertedRecords", "UpdatedRecords", "UnchangedRecords", "PreservedNonObservedRecords",
     "RemovedFromSnapshotRecords", "WithdrawnRecords", "RejectedRecords", "ExtractionErrors",
     "HistoricalRevisions", "RunStatus",
 ]
+RECONCILIATION_COLUMNS = RECONCILIATION_V1_COLUMNS + [
+    "Repository", "Dataset", "StartedAtUtc", "CompletedAtUtc", "DurationSeconds",
+    "RawRecords", "DuplicateCount", "WarningCount", "ErrorCount",
+    "PreviousSchemaVersion", "DataSchemaVersion", "SchemaMigrationPerformed",
+    "ReconciliationBaselineAvailable", "ReconciliationStatus", "ExtractionComplete",
+    "OutputFileSizeBytes", "OutputFileHash",
+]
 
 def write_reconciliation(paths, source, previous, accepted, rejected_count, history_count,
-                         *, baseline_status=None, status="SUCCESS", extraction_complete=True):
+                         *, baseline_status=None, status="SUCCESS", extraction_complete=True,
+                         started_at=None, raw_count=None, duplicate_count=None, warning_count=None,
+                         error_count=None, previous_schema_version=None, output_bytes=None):
     import uuid
     run_id = os.getenv("GITHUB_RUN_ID") or str(uuid.uuid4())
     attempt = os.getenv("GITHUB_RUN_ATTEMPT", "1")
-    now = utc_string()
+    finished_at = utc_now()
+    now = utc_string(finished_at)
+    baseline_status = baseline_status or ("SCHEMA_MISMATCH" if previous is None else "AVAILABLE")
+    reconciliation_status = (
+        "FAILED" if status != "SUCCESS" else
+        "INCOMPLETE_EXTRACTION" if not extraction_complete else
+        {"MIGRATED": "SUCCESS_AFTER_MIGRATION", "AVAILABLE": "SUCCESS"}.get(baseline_status, baseline_status)
+    )
     new = {r["RecordId"]: r for r in accepted}
     old = None if previous is None else {r["RecordId"]: r for r in previous}
     row = {
         "RunId": run_id, "RunAttempt": attempt, "RunAtUtc": now,
-        "SnapshotDate": now[:10], "SchemaVersion": "1.0", "Source": source,
+        "SnapshotDate": now[:10], "SchemaVersion": "1.1", "Source": source,
         "BaselineStatus": baseline_status or ("SCHEMA_MISMATCH" if old is None else "AVAILABLE"),
         "PreviousRecords": None if old is None else len(old),
         "ExtractedUniqueRecords": len(new), "PublishedRecords": len(new) if status == "SUCCESS" else None,
         "PreservedNonObservedRecords": 0 if extraction_complete and status == "SUCCESS" else None, "WithdrawnRecords": None,
         "RejectedRecords": rejected_count, "ExtractionErrors": 0 if status == "SUCCESS" else None,
         "HistoricalRevisions": history_count, "RunStatus": status,
+        "Repository": os.getenv("GITHUB_REPOSITORY"),
+        "Dataset": paths.NORMALIZED_FILE.stem,
+        "StartedAtUtc": utc_string(started_at) if started_at else None,
+        "CompletedAtUtc": now,
+        "DurationSeconds": round((finished_at - started_at).total_seconds(), 3) if started_at else None,
+        "RawRecords": raw_count, "DuplicateCount": duplicate_count,
+        "WarningCount": warning_count, "ErrorCount": error_count,
+        "PreviousSchemaVersion": previous_schema_version,
+        "DataSchemaVersion": ";".join(sorted({str(r["SchemaVersion"]) for r in accepted if r.get("SchemaVersion")})) or None,
+        "SchemaMigrationPerformed": baseline_status == "MIGRATED",
+        "ReconciliationBaselineAvailable": previous is not None,
+        "ReconciliationStatus": reconciliation_status,
+        "ExtractionComplete": extraction_complete,
+        "OutputFileSizeBytes": len(output_bytes) if output_bytes is not None and status == "SUCCESS" else None,
+        "OutputFileHash": hashlib.sha256(output_bytes).hexdigest() if output_bytes is not None and status == "SUCCESS" else None,
     }
     if old is not None and status == "SUCCESS" and extraction_complete:
         common = old.keys() & new.keys()
@@ -375,7 +422,11 @@ def write_reconciliation(paths, source, previous, accepted, rejected_count, hist
                    RemovedFromSnapshotRecords=len(old.keys() - new.keys()))
     current = paths.STATISTICS_FILE.with_name(paths.STATISTICS_FILE.name.replace("-statistics.csv", "-reconciliation.csv"))
     history = paths.STATISTICS_FILE.with_name(paths.STATISTICS_FILE.name.replace("-statistics.csv", "-reconciliation-history.csv"))
-    past = read_csv(history, RECONCILIATION_COLUMNS)
+    try:
+        past = read_csv(history, RECONCILIATION_COLUMNS)
+    except CsvSchemaMismatch:
+        past = read_csv(history, RECONCILIATION_V1_COLUMNS)
+        archive_legacy_csv(history)
     past = [r for r in past if (r["RunId"], r["RunAttempt"]) != (run_id, attempt)]
     atomic_text(current, serialize_csv([row], RECONCILIATION_COLUMNS))
     atomic_text(history, serialize_csv(past + [row], RECONCILIATION_COLUMNS))
@@ -393,13 +444,15 @@ def run_pipeline(
     if len(output_columns) != len(set(output_columns)) or output_columns[:len(OUTPUT_COLUMNS)] != OUTPUT_COLUMNS:
         raise ValueError("Source output columns must extend the ordered base contract without duplicates")
     log_setup(paths.LOG_FILE)
-    snapshot, ingested = utc_now().date().isoformat(), utc_string()
+    started_at = utc_now()
+    snapshot, ingested = started_at.date().isoformat(), utc_string(started_at)
     warnings: list[dict[str, str]] = []
     rejected: list[dict[str, str]] = []
     accepted: list[dict[str, Any]] = []
     raw_count = 0
     baseline = None
     baseline_status = "FIRST_RUN"
+    previous_schema_version = None
     history_count = None
     extraction_complete = False
     status = "FAILED"
@@ -411,6 +464,15 @@ def run_pipeline(
 
     try:
         if paths.NORMALIZED_FILE.exists():
+            with paths.NORMALIZED_FILE.open(encoding="utf-8-sig", newline="") as stream:
+                for delimiter in (CSV_SEPARATOR, ","):
+                    stream.seek(0)
+                    reader = csv.DictReader(stream, delimiter=delimiter)
+                    if "SchemaVersion" in (reader.fieldnames or []):
+                        previous_schema_version = ";".join(sorted({
+                            row["SchemaVersion"] for row in reader if row.get("SchemaVersion")
+                        })) or None
+                        break
             try:
                 baseline = read_csv(paths.NORMALIZED_FILE, output_columns)
                 baseline_status = "AVAILABLE"
@@ -539,16 +601,22 @@ def run_pipeline(
                 if status == "SUCCESS":
                     status = "FAILED"
                     error_message = "Could not write statistics history"
+    metrics = dict(started_at=started_at, raw_count=raw_count,
+                   duplicate_count=sum(r["ErrorCodes"] == "DUPLICATE_RECORD_ID" for r in rejected),
+                   warning_count=len(warnings), error_count=int(status != "SUCCESS"),
+                   previous_schema_version=previous_schema_version)
     if status != "SUCCESS":
         try:
             write_reconciliation(paths, source, baseline, accepted, len(rejected), history_count,
-                                 baseline_status=baseline_status, status="FAILED", extraction_complete=False)
+                                 baseline_status=baseline_status, status="FAILED", extraction_complete=False, **metrics)
         except Exception:
             LOG.exception("Could not write failed-run reconciliation")
         raise RuntimeError(error_message or "Pipeline failed")
+    output_text = serialize_csv(accepted, output_columns)
     write_reconciliation(paths, source, baseline, accepted, len(rejected), history_count,
-                         baseline_status=baseline_status if extraction_complete else "INCOMPLETE_EXTRACTION",
-                         extraction_complete=extraction_complete)
-    atomic_text(paths.NORMALIZED_FILE, serialize_csv(accepted, output_columns))
+                         baseline_status=baseline_status,
+                         extraction_complete=extraction_complete,
+                         output_bytes=output_text.encode("utf-8"), **metrics)
+    atomic_text(paths.NORMALIZED_FILE, output_text)
     LOG.info("Published %s records to %s", len(accepted), paths.NORMALIZED_FILE)
     return stats

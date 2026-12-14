@@ -49,3 +49,29 @@ def test_incomplete_and_failed_reconciliation_counts_are_unknown(tmp_path, monke
     assert row["RunStatus"] == "FAILED"
     assert row["PublishedRecords"] == ""
     assert row["UpdatedRecords"] == ""
+
+
+def test_reconciliation_v1_history_is_preserved_and_metrics_are_sql_ready(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import hashlib
+    paths = rc.output_paths(tmp_path, "sample")
+    history = paths.STATISTICS_FILE.with_name("sample-reconciliation-history.csv")
+    old_stats = {"RunId": "old", "RunAttempt": "1", "SchemaVersion": "1.0", "Source": "S"}
+    rc.atomic_text(history, rc.serialize_csv([old_stats], rc.RECONCILIATION_V1_COLUMNS))
+    original = history.read_bytes()
+    monkeypatch.setenv("GITHUB_RUN_ID", "new")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    payload = b"validated csv"
+    rc.write_reconciliation(paths, "S", [], [{"RecordId": "a", "ContentHash": "1", "SchemaVersion": "2.1"}], 0, 1,
+                            baseline_status="MIGRATED", started_at=datetime.now(timezone.utc),
+                            previous_schema_version="2.0", output_bytes=payload, raw_count=1)
+    rows = rc.read_csv(history, rc.RECONCILIATION_COLUMNS)
+    assert len(rows) == 2 and rows[0]["RunId"] == "old"
+    assert rows[0]["OutputFileHash"] == ""
+    assert rows[1]["Repository"] == "owner/repo"
+    assert rows[1]["ReconciliationStatus"] == "SUCCESS_AFTER_MIGRATION"
+    assert rows[1]["PreviousSchemaVersion"] == "2.0"
+    assert rows[1]["DataSchemaVersion"] == "2.1"
+    assert rows[1]["OutputFileHash"] == hashlib.sha256(payload).hexdigest()
+    assert rows[1]["OutputFileSizeBytes"] == str(len(payload))
+    assert any(p.read_bytes() == original for p in (tmp_path / "data/legacy").glob("*.csv"))
