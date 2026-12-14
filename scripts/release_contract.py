@@ -341,6 +341,44 @@ def log_setup(path: Path) -> None:
     LOG.addHandler(stream_handler)
 
 
+RECONCILIATION_COLUMNS = [
+    "RunId", "RunAttempt", "RunAtUtc", "SnapshotDate", "SchemaVersion", "Source",
+    "BaselineStatus", "PreviousRecords", "ExtractedUniqueRecords", "PublishedRecords",
+    "InsertedRecords", "UpdatedRecords", "UnchangedRecords", "PreservedNonObservedRecords",
+    "RemovedFromSnapshotRecords", "WithdrawnRecords", "RejectedRecords", "ExtractionErrors",
+    "HistoricalRevisions", "RunStatus",
+]
+
+def write_reconciliation(paths, source, previous, accepted, rejected_count, history_count):
+    import uuid
+    run_id = os.getenv("GITHUB_RUN_ID") or str(uuid.uuid4())
+    attempt = os.getenv("GITHUB_RUN_ATTEMPT", "1")
+    now = utc_string()
+    new = {r["RecordId"]: r for r in accepted}
+    old = None if previous is None else {r["RecordId"]: r for r in previous}
+    row = {
+        "RunId": run_id, "RunAttempt": attempt, "RunAtUtc": now,
+        "SnapshotDate": now[:10], "SchemaVersion": "1.0", "Source": source,
+        "BaselineStatus": "SCHEMA_MISMATCH" if old is None else "AVAILABLE",
+        "PreviousRecords": None if old is None else len(old),
+        "ExtractedUniqueRecords": len(new), "PublishedRecords": len(new),
+        "PreservedNonObservedRecords": 0, "WithdrawnRecords": None,
+        "RejectedRecords": rejected_count, "ExtractionErrors": 0,
+        "HistoricalRevisions": history_count, "RunStatus": "SUCCESS",
+    }
+    if old is not None:
+        common = old.keys() & new.keys()
+        changed = sum(old[k]["ContentHash"] != new[k]["ContentHash"] for k in common)
+        row.update(InsertedRecords=len(new.keys() - old.keys()),
+                   UpdatedRecords=changed, UnchangedRecords=len(common) - changed,
+                   RemovedFromSnapshotRecords=len(old.keys() - new.keys()))
+    current = paths.STATISTICS_FILE.with_name(paths.STATISTICS_FILE.name.replace("-statistics.csv", "-reconciliation.csv"))
+    history = paths.STATISTICS_FILE.with_name(paths.STATISTICS_FILE.name.replace("-statistics.csv", "-reconciliation-history.csv"))
+    past = read_csv(history, RECONCILIATION_COLUMNS)
+    past = [r for r in past if (r["RunId"], r["RunAttempt"]) != (run_id, attempt)]
+    atomic_text(current, serialize_csv([row], RECONCILIATION_COLUMNS))
+    atomic_text(history, serialize_csv(past + [row], RECONCILIATION_COLUMNS))
+
 def run_pipeline(
     *, source: str, paths: Paths,
     extractor: Callable[[], Iterable[dict[str, Any]]],
@@ -359,6 +397,7 @@ def run_pipeline(
     rejected: list[dict[str, str]] = []
     accepted: list[dict[str, Any]] = []
     raw_count = 0
+    baseline = None
     status = "FAILED"
     error_message = None
 
@@ -367,6 +406,10 @@ def run_pipeline(
         LOG.warning("%s %s", code, message)
 
     try:
+        try:
+            baseline = read_csv(paths.NORMALIZED_FILE, output_columns)
+        except CsvSchemaMismatch:
+            warn("RECONCILIATION_BASELINE_UNAVAILABLE", "Previous snapshot schema differs; change counts will be null")
         records = extractor()  # failure must NOT fall back silently to stale data
         seen: set[str] = set()
         for index, item in enumerate(records):
@@ -475,6 +518,7 @@ def run_pipeline(
                     error_message = "Could not write statistics history"
     if status != "SUCCESS":
         raise RuntimeError(error_message or "Pipeline failed")
+    write_reconciliation(paths, source, baseline, accepted, len(rejected), len(history_rows))
     atomic_text(paths.NORMALIZED_FILE, serialize_csv(accepted, output_columns))
     LOG.info("Published %s records to %s", len(accepted), paths.NORMALIZED_FILE)
     return stats
