@@ -58,6 +58,8 @@ jobs:
             data/rejected/microsoft-lifecycle-rejected.csv \
             data/metadata/microsoft-lifecycle-statistics.csv \
             data/metadata/microsoft-lifecycle-statistics-history.csv \
+            data/metadata/microsoft-lifecycle-reconciliation.csv \
+            data/metadata/microsoft-lifecycle-reconciliation-history.csv \
             data/metadata/microsoft-lifecycle-warnings.csv
           if [ -d data/legacy ]; then
             git add -A -- data/legacy/
@@ -67,12 +69,6 @@ jobs:
             exit 0
           fi
           git commit -m 'data: publish expanded EUC lifecycle CSV'
-          # Never rebase a dirty worktree; unlike the exporter, this job
-          # starts fresh and receives only the validated publication files.
-          test -z "$(git status --porcelain)" || {
-            echo 'Uncommitted files remain after publishing selection.' >&2
-            git status --short
-            exit 1
-          }
-          git pull --rebase origin main
+          # Runtime diagnostics are local only; stage no unrelated files.
+          git pull --rebase --autostash origin main
           git push origin HEAD:main
